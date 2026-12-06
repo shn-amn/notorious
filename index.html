@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notorious</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #stage {
+    position: fixed; inset: 0;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .emoji {
+    position: absolute;
+    line-height: 1;
+    will-change: opacity;
+    user-select: none;
+    pointer-events: none;
+  }
+  #hud {
+    position: fixed; left: 8px; bottom: 8px; z-index: 2;
+    font: 11px/1.4 ui-monospace, monospace;
+    color: rgba(255,255,255,.55); white-space: pre;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="hud" hidden></div>
+
+<script>
+"use strict";
+
+/* ============================================================================
+ * CONFIG — edit these and reload. See SPEC.md for what each controls.
+ * ==========================================================================*/
+const CONFIG = {
+  // Emoji to use. Duplicates increase that emoji's probability. Pick from
+  // emoji-reference.html (click a glyph to copy it).
+  emojis: [
+    "🤣", "🫠", "🤪", "🤐", "🤮", "🤕", "🥺", "😭", "😞", "☠",
+    "😠", "😈", "😤", "😖", "😖", "😭", "🤬", "🤬", "🤬", "🤬",
+  ],
+
+  // Colours. One background; foreground duplicates weight the choice.
+  background: "#000000",
+  foregroundColors: ["#202020", "#202020", "#202020", "#202020", "#202020", "#202020", "#e00000"],
+
+  // Density. stableDensity is the covered-area fraction where an emoji is
+  // equally likely to appear and disappear; sparse regions settle here.
+  // Because placement targets the sparsest of `placementCandidates` spots, the
+  // average fill runs a bit higher (roughly 1.5× at the default candidate count).
+  // densityRadius is the local neighbourhood (px) used to measure density.
+  stableDensity: 0.1,
+  densitySteepness: 20,     // k: how sharply rates respond to density
+  densityRadius: 400,       // px
+
+  // Event rates (per second, before density scaling). Keep equal so that
+  // stableDensity is the true equilibrium; both small = slower changes.
+  appearRate: 0.08,
+  disappearRate: 0.08,
+
+  // How many random candidate spots to compare per spawn attempt (higher =
+  // better spread, more cost).
+  placementCandidates: 16,
+  maxEmojis: 160,
+
+  // Bounds + "normality" (0 = uniform box, 1 ≈ normal) for each random value.
+  size:      { min: 50,  max: 200, normality: 0.55 },  // px
+  angle:     { min: -50, max: 50,  normality: 0.20 },  // degrees
+  fade:      { min: 1.0, max: 3.5, normality: 0.40 },  // seconds
+  frequency: { min: 0.4, max: 2.2, normality: 0.50 },  // rate multiplier
+
+  // Timing + reproducibility. seed: null = random each run.
+  tickMs: 200,
+  seed: null,
+
+  // Font + debug HUD.
+  fontFamily: '"Noto Emoji", sans-serif',
+  fontWeight: 600,
+  debug: false,
+};
+
+/* ============================================================================
+ * Implementation below — you normally only edit CONFIG.
+ * ==========================================================================*/
+
+const stage = document.getElementById("stage");
+const hud = document.getElementById("hud");
+stage.style.setProperty("--bg", CONFIG.background);
+
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+const pick = (arr) => arr[(rng() * arr.length) | 0];
+
+/* --- seeded PRNG ---------------------------------------------------------*/
+let rng;
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+rng = mulberry32(CONFIG.seed == null ? (Math.random() * 2 ** 32) >>> 0 : CONFIG.seed >>> 0);
+
+/* --- random distributions (Beta(a,a): a=1 uniform, larger ≈ normal) ------*/
+function randn() {
+  let u = 0, v = 0;
+  while (u === 0) u = rng();
+  while (v === 0) v = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+function gamma(shape) { // Marsaglia–Tsang, shape >= 1
+  const d = shape - 1 / 3, c = 1 / Math.sqrt(9 * d);
+  for (;;) {
+    let x, v;
+    do { x = randn(); v = 1 + c * x; } while (v <= 0);
+    v = v * v * v;
+    const u = rng();
+    if (u < 1 - 0.0331 * x * x * x * x) return d * v;
+    if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return d * v;
+  }
+}
+function beta(a, b) { const x = gamma(a), y = gamma(b); return x / (x + y); }
+function distValue(spec) {
+  const a = 1 + clamp(spec.normality || 0, 0, 1) * 5;
+  return spec.min + beta(a, a) * (spec.max - spec.min);
+}
+
+/* --- geometry: oriented bounding boxes ----------------------------------*/
+function corners(e) {
+  const hx = e.w / 2, hy = e.h / 2, c = Math.cos(e.angleRad), s = Math.sin(e.angleRad);
+  return [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]]
+    .map(([x, y]) => [e.x + x * c - y * s, e.y + x * s + y * c]);
+}
+function overlaps(a, b) { // SAT for two oriented boxes
+  const A = corners(a), B = corners(b);
+  const axes = [
+    [Math.cos(a.angleRad), Math.sin(a.angleRad)],
+    [Math.cos(a.angleRad + Math.PI / 2), Math.sin(a.angleRad + Math.PI / 2)],
+    [Math.cos(b.angleRad), Math.sin(b.angleRad)],
+    [Math.cos(b.angleRad + Math.PI / 2), Math.sin(b.angleRad + Math.PI / 2)],
+  ];
+  for (const ax of axes) {
+    let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
+    for (const p of A) { const d = p[0] * ax[0] + p[1] * ax[1]; if (d < minA) minA = d; if (d > maxA) maxA = d; }
+    for (const p of B) { const d = p[0] * ax[0] + p[1] * ax[1]; if (d < minB) minB = d; if (d > maxB) maxB = d; }
+    if (maxA < minB || maxB < minA) return false;
+  }
+  return true;
+}
+function overlapsAny(cand) {
+  for (const e of emojis) if (overlaps(cand, e)) return true;
+  return false;
+}
+function densityAt(x, y, exclude) {
+  const R = CONFIG.densityRadius, area = Math.PI * R * R;
+  let sum = 0;
+  for (const e of emojis) {
+    if (e === exclude) continue;
+    const dx = e.x - x, dy = e.y - y;
+    if (dx * dx + dy * dy <= R * R) sum += e.w * e.h;
+  }
+  return sum / area;
+}
+
+/* --- simulation state ---------------------------------------------------*/
+const emojis = [];
+let W = 0, H = 0;
+let spawnAttempts = 1;
+
+function measure() {
+  W = stage.clientWidth;
+  H = stage.clientHeight;
+  // Enough attempts per tick that the field can reach the stable density:
+  // target emoji count ≈ stableDensity × area ÷ average emoji area.
+  const avgSize = (CONFIG.size.min + CONFIG.size.max) / 2;
+  spawnAttempts = clamp(Math.round((CONFIG.stableDensity * W * H) / (avgSize * avgSize)), 1, 400);
+}
+
+function attemptSpawn(dt) {
+  if (emojis.length >= CONFIG.maxEmojis) return;
+  let best = null, bestD = Infinity;
+  for (let i = 0; i < CONFIG.placementCandidates; i++) {
+    const size = distValue(CONFIG.size);
+    const angle = distValue(CONFIG.angle);
+    const m = size / 2;
+    const x = m + rng() * Math.max(1, W - size);
+    const y = m + rng() * Math.max(1, H - size);
+    const cand = { x, y, w: size, h: size, angleRad: (angle * Math.PI) / 180 };
+    if (overlapsAny(cand)) continue;
+    const d = densityAt(x, y);
+    if (d < bestD) { bestD = d; best = { x, y, size, angle, freq: distValue(CONFIG.frequency), fade: distValue(CONFIG.fade) }; }
+  }
+  if (!best) return;
+  const p = 1 - Math.exp(-CONFIG.appearRate * best.freq * sigmoid(CONFIG.densitySteepness * (CONFIG.stableDensity - bestD)) * dt);
+  if (rng() < p) spawn(best);
+}
+
+function spawn(c) {
+  const fade = reducedMotion ? 0 : c.fade;
+  const el = document.createElement("span");
+  el.className = "emoji";
+  // Strip U+FE0F: it triggers the system colour-emoji fallback, defeating the
+  // monochrome font. Noto Emoji renders the base codepoint monochrome.
+  el.textContent = pick(CONFIG.emojis).replace(/\uFE0F/g, "");
+  el.style.cssText =
+    `left:${c.x}px;top:${c.y}px;font-size:${c.size}px;` +
+    `font-family:${CONFIG.fontFamily};font-weight:${CONFIG.fontWeight};` +
+    `color:${pick(CONFIG.foregroundColors)};opacity:0;` +
+    `transform:translate(-50%,-50%) rotate(${c.angle}deg);` +
+    `transition:opacity ${fade}s linear;`;
+  stage.appendChild(el);
+  const e = { x: c.x, y: c.y, w: c.size, h: c.size, angleRad: (c.angle * Math.PI) / 180, freq: c.freq, fade, el, fading: false };
+  emojis.push(e);
+  if (fade > 0) {
+    // Force a style flush so the initial opacity:0 is committed before flipping
+    // to 1. Without this, WebKit (Plash / WebViewScreenSaver) can coalesce the
+    // insertion and the change into one frame and skip the fade-in.
+    void el.offsetWidth;
+    el.style.opacity = "1";
+  } else {
+    el.style.opacity = "1";
+  }
+}
+
+function fadeOut(e) {
+  if (e.fading) return;
+  e.fading = true;
+  e.el.style.opacity = "0";
+  const done = () => {
+    e.el.remove();
+    const i = emojis.indexOf(e);
+    if (i >= 0) emojis.splice(i, 1);
+  };
+  if (e.fade > 0) setTimeout(done, e.fade * 1000 + 50);
+  else done();
+}
+
+function tick() {
+  const dt = CONFIG.tickMs / 1000;
+  for (const e of [...emojis]) {
+    if (e.fading) continue;
+    const d = densityAt(e.x, e.y, e);
+    const p = 1 - Math.exp(-CONFIG.disappearRate * e.freq * sigmoid(CONFIG.densitySteepness * (d - CONFIG.stableDensity)) * dt);
+    if (rng() < p) fadeOut(e);
+  }
+  for (let i = 0; i < spawnAttempts; i++) attemptSpawn(dt);
+  if (CONFIG.debug) hud.textContent = `emojis ${emojis.length}  density(centre) ${densityAt(W / 2, H / 2).toFixed(3)}  seed ${CONFIG.seed ?? "random"}`;
+}
+
+/* --- lifecycle ----------------------------------------------------------*/
+let timer = null;
+function start() { if (!timer) timer = setInterval(tick, CONFIG.tickMs); }
+function stop() { if (timer) { clearInterval(timer); timer = null; } }
+
+measure();
+if (CONFIG.debug) hud.hidden = false;
+addEventListener("resize", measure);
+document.addEventListener("visibilitychange", () => (document.hidden ? stop() : start()));
+start();
+</script>
+</body>
+</html>
